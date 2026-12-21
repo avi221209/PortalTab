@@ -8,7 +8,7 @@
 
   --text-primary: #e2e8f0;
   --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-muted: #7e91ab;
 
   --accent-portal: #22d3ee;
   --accent-portal-soft: rgba(34, 211, 238, 0.28);
@@ -74,12 +74,6 @@ body {
   position: fixed;
   opacity: 1;
   background-color: var(--border-wall);
-  transition:
-    background-color 260ms ease,
-    box-shadow 260ms ease,
-    opacity 260ms ease,
-    width 220ms ease,
-    height 220ms ease;
 }
 
 .portal-edge--left {
@@ -110,44 +104,64 @@ body {
   height: 2px;
 }
 
-/* Active glowing portal edge strips (subtle ambient seam; canvas draws exact overlap energy field) */
-.portal-edge--left.is-active {
+/* Overlap-cropped glowing portal strip (matches exact [spanStart, spanEnd]) */
+.portal-edge__glow {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms ease;
+}
+
+.portal-edge--left .portal-edge__glow {
+  left: 0;
   width: 3px;
-  background: linear-gradient(180deg, rgba(34, 211, 238, 0.12), rgba(34, 211, 238, 0.65) 50%, rgba(34, 211, 238, 0.12));
+  top: 0;
+  height: 0;
+  background: linear-gradient(180deg, rgba(34, 211, 238, 0.2), rgba(34, 211, 238, 0.92) 50%, rgba(34, 211, 238, 0.2));
   box-shadow:
     0 0 12px var(--accent-portal-soft),
-    6px 0 24px rgba(34, 211, 238, 0.16);
-  animation: portalPulse 2.2s ease-in-out infinite;
+    6px 0 24px rgba(34, 211, 238, 0.22);
 }
 
-.portal-edge--right.is-active {
+.portal-edge--right .portal-edge__glow {
+  right: 0;
   width: 3px;
-  background: linear-gradient(180deg, rgba(34, 211, 238, 0.12), rgba(34, 211, 238, 0.65) 50%, rgba(34, 211, 238, 0.12));
+  top: 0;
+  height: 0;
+  background: linear-gradient(180deg, rgba(34, 211, 238, 0.2), rgba(34, 211, 238, 0.92) 50%, rgba(34, 211, 238, 0.2));
   box-shadow:
     0 0 12px var(--accent-portal-soft),
-    -6px 0 24px rgba(34, 211, 238, 0.16);
-  animation: portalPulse 2.2s ease-in-out infinite;
+    -6px 0 24px rgba(34, 211, 238, 0.22);
 }
 
-.portal-edge--top.is-active {
+.portal-edge--top .portal-edge__glow {
+  top: 0;
   height: 3px;
-  background: linear-gradient(90deg, rgba(52, 211, 153, 0.12), rgba(52, 211, 153, 0.65) 50%, rgba(52, 211, 153, 0.12));
+  left: 0;
+  width: 0;
+  background: linear-gradient(90deg, rgba(52, 211, 153, 0.2), rgba(52, 211, 153, 0.92) 50%, rgba(52, 211, 153, 0.2));
   box-shadow:
     0 0 12px var(--accent-vertical-soft),
-    0 6px 24px rgba(52, 211, 153, 0.16);
-  animation: portalPulse 2.2s ease-in-out infinite;
+    0 6px 24px rgba(52, 211, 153, 0.22);
 }
 
-.portal-edge--bottom.is-active {
+.portal-edge--bottom .portal-edge__glow {
+  bottom: 0;
   height: 3px;
-  background: linear-gradient(90deg, rgba(52, 211, 153, 0.12), rgba(52, 211, 153, 0.65) 50%, rgba(52, 211, 153, 0.12));
+  left: 0;
+  width: 0;
+  background: linear-gradient(90deg, rgba(52, 211, 153, 0.2), rgba(52, 211, 153, 0.92) 50%, rgba(52, 211, 153, 0.2));
   box-shadow:
     0 0 12px var(--accent-vertical-soft),
-    0 -6px 24px rgba(52, 211, 153, 0.16);
+    0 -6px 24px rgba(52, 211, 153, 0.22);
+}
+
+.portal-edge.is-active .portal-edge__glow {
+  opacity: 1;
   animation: portalPulse 2.2s ease-in-out infinite;
 }
 
-.portal-edge.is-flashing {
+.portal-edge.is-flashing .portal-edge__glow {
   filter: brightness(1.85);
 }
 
@@ -501,18 +515,45 @@ kbd {
 
 .hint {
   margin: 0;
-  padding: 4px 8px;
-  border-radius: 4px;
-  background: rgba(6, 9, 15, 0.62);
-  color: var(--text-muted);
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: rgba(9, 14, 23, 0.92);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
   font-size: 10.5px;
   font-family: var(--font-mono);
   letter-spacing: 0.01em;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   transition: opacity 260ms ease;
 }
 
 .hint.is-dimmed {
-  opacity: 0.65;
+  opacity: 0.88;
+}
+
+/* Reduced motion: disable pulses and flashing animations while preserving crisp layout */
+@media (prefers-reduced-motion: reduce) {
+  .portal-edge.is-active .portal-edge__glow {
+    animation: none;
+    opacity: 1;
+  }
+
+  .portal-edge.is-flashing .portal-edge__glow {
+    filter: none;
+  }
+
+  .status-dot--waiting {
+    animation: none;
+    opacity: 1;
+  }
+
+  .portal-edge__glow,
+  .btn,
+  .hint,
+  .toggle-indicator {
+    transition: none;
+  }
 }
 
 @media (max-width: 780px) {

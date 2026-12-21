@@ -20,6 +20,8 @@ A zero-dependency cross-window physics sandbox built strictly with **Vanilla HTM
 > **Important:** Open the URL in **two separate browser windows placed side-by-side** (not two tabs inside the same window). Only separate windows have distinct screen positions (`window.screenX`, `window.screenY`) so PortalTab can detect which viewport edges touch and illuminate the active portal border.
 >
 > **Tip:** Serve the folder over `http://localhost` for the most consistent `BroadcastChannel` origin sharing across all browsers (some browsers restrict `BroadcastChannel` behavior across separate `file://` windows).
+>
+> **DevTools note:** Vertical alignment uses `window.outerHeight - window.innerHeight` to estimate top browser chrome. If you dock DevTools to the bottom of one window, that difference inflates and shifts the ball's `y` offset—undock DevTools (or dock it as a separate window) for exact physical alignment.
 
 ### Option A — Local Static Server (Recommended)
 ```bash
@@ -89,10 +91,10 @@ npx serve -l 8080 .
 
 1. **Identity & Channel (`app.js:48-61`):** Each window generates a unique UUID via `crypto.randomUUID()` (with fallback) and joins `new BroadcastChannel('portaltab-sync')`.
 2. **Coordinate System (`app.js:67-78`):** `getWindowBounds(id)` estimates browser chrome offsets to convert local viewport coordinates into a shared global screen-space rectangle.
-3. **Peer Discovery & Portal Detection (`app.js:517-695`):** Windows broadcast `HEARTBEAT` every `140ms` (and immediately on move/resize). Silent peers expire after `1200ms` via `expireStalePeers()`. `recomputePortals()` checks proximity (`140px`) and perpendicular overlap (`56px`) to activate portals and compute the exact aperture `[spanStart, spanEnd]`.
-4. **Live Radar Telemetry & Mode Sync (`app.js:544-563`, `app.js:997-1012`, `app.js:1883-2019`):** `BALL_TELEMETRY` broadcasts global ball coordinates ~15x/sec so idle windows track remote balls on the SVG mini-radar. `MODE_SYNC` keeps `gravityMode` and `bumperEnabled` aligned across windows.
-5. **Delta-Time Physics Loop (`app.js:1163-1363`, `app.js:2274-2287`):** `requestAnimationFrame` clamps `dt` to `MAX_DT = 0.05s` (`50ms`), updates ambient portal sparks, shockwaves, bumper collisions, wall/portal edges, and elastic ball-to-ball collisions.
-6. **Per-Ball Anti-Duplication & Recovery (`app.js:791-944`, `app.js:1030-1085`, `app.js:2252-2266`):** Every crossing uses a unique `transferId`, `ballId`, monotonic `seq`, immediate removal from local `balls[]`, `processedTransferIds` deduplication, `entryEdgeImmunity`, `180ms` cooldown, `450ms` ACK rollback, and `PEER_LEAVE` rescue.
+3. **Peer Discovery, Visibility & Portal Detection (`app.js:569-772`):** Windows broadcast `HEARTBEAT` every `140ms` (with `hidden: document.hidden` immediately on `visibilitychange` at `app.js:2502-2510`). Hidden/minimized peers stay listed without tripping the `1200ms` timeout, close their portals immediately, and are removed cleanly on `PEER_LEAVE`. `recomputePortals()` enforces symmetric vertical portals (`verticalPortalEnabled && peer.verticalEnabled`) and crops both the canvas energy field and CSS `.portal-edge__glow` strip to `[spanStart, spanEnd]`.
+4. **Live Radar Telemetry & Mode Sync (`app.js:597-616`, `app.js:1141-1156`, `app.js:2057-2193`):** `BALL_TELEMETRY` broadcasts global ball coordinates ~15x/sec so idle windows track remote balls on the SVG mini-radar. `MODE_SYNC` keeps `gravityMode` and `bumperEnabled` aligned across windows.
+5. **Delta-Time Physics Loop (`app.js:1332-1532`, `app.js:2531-2546`):** `requestAnimationFrame` clamps `dt` to `MAX_DT = 0.05s` (`50ms`), updates ambient portal sparks, shockwaves, bumper collisions, wall/portal edges, and elastic ball-to-ball collisions. `prefers-reduced-motion` suppresses only pulses, sparks, waves, shake, and squash—physics is unchanged.
+6. **Single-`ballId` Anti-Duplication & Exit Cleanup (`app.js:783-1084`, `app.js:1176-1248`, `app.js:2436-2499`):** Incoming handoffs upsert by `ballId`, preserve raw `(vx, vy)`, re-ACK duplicate `transferId`s, reject cancelled/pre-reset transfers, and rollback on missing ACK by reusing `ballId` and sending `BALL_HANDOFF_CANCEL` while ignoring late ACKs. `teardown()` cancels `rAF` and all timers, removes listeners, closes `audioCtx` and the channel, and handles bfcache `pagehide`/`pageshow`.
 
 ---
 
@@ -102,23 +104,23 @@ npx serve -l 8080 .
 
 > *"What exact values are you sending over BroadcastChannel when the ball crosses over? If Window B is placed slightly lower than Window A on my screen, show me where you adjust the ball's y position so it lines up."*
 
-#### 1. Exact payload sent over `BroadcastChannel('portaltab-sync')` (`app.js:853-867`)
+#### 1. Exact payload sent over `BroadcastChannel('portaltab-sync')` (`app.js:988-1002`)
 When a ball crosses an open portal edge, `initiateHandoff(ballIndex, exitEdge, portal)` sends this exact `BALL_HANDOFF` object:
 
 ```js
 sendMessage({
   type: 'BALL_HANDOFF',
-  transferId,          // unique UUID generated via generateId() (app.js:797)
-  ballId: outgoing.id, // unique ball ID for multi-ball anti-duplication
-  seq: nextSeq,        // monotonically increasing sequence number (app.js:798)
+  transferId,          // unique UUID generated via generateId() (app.js:917)
+  ballId: outgoing.id, // unique ball ID for upsert / at-most-once ownership
+  seq: nextSeq,        // monotonically increasing sequence number (app.js:918)
   fromId: TAB_ID,      // sender window UUID
   toId: portal.peerId, // target peer window UUID
   exitEdge,            // 'left' | 'right' | 'top' | 'bottom'
-  entryEdge,           // OPPOSITE_EDGE[exitEdge] (app.js:802)
-  globalX,             // localBounds.x + outgoing.x (app.js:803)
-  globalY,             // localBounds.y + outgoing.y (app.js:804)
-  vx: outgoing.vx,     // horizontal velocity (px/s)
-  vy: outgoing.vy,     // vertical velocity (px/s)
+  entryEdge,           // OPPOSITE_EDGE[exitEdge] (app.js:922)
+  globalX,             // localBounds.x + outgoing.x (app.js:923)
+  globalY,             // localBounds.y + outgoing.y (app.js:924)
+  vx: outgoing.vx,     // raw horizontal velocity (px/s, preserved unchanged)
+  vy: outgoing.vy,     // raw vertical velocity (px/s, preserved unchanged)
   radius: outgoing.radius // ball radius in px
 });
 ```
@@ -126,21 +128,22 @@ sendMessage({
 #### 2. How the ball's `y` position is adjusted when Window B sits lower than Window A
 1. **Both windows compute their inner viewport origin in screen coordinates (`app.js:67-78`):**
    `getWindowBounds(id)` compensates for browser chrome (`chromeOffsetX = (window.outerWidth - window.innerWidth) / 2`, `chromeOffsetY = window.outerHeight - window.innerHeight`) to produce `x = window.screenX + chromeOffsetX` and `y = window.screenY + chromeOffsetY`.
-2. **Sender converts local `y` to screen-space `globalY` (`app.js:803-804`):**
+2. **Sender converts local `y` to screen-space `globalY` (`app.js:923-924`):**
    ```js
    const globalX = localBounds.x + outgoing.x;
    const globalY = localBounds.y + outgoing.y;
    ```
-3. **Receiver refreshes its own bounds and subtracts `localBounds.y` (`app.js:892-897`):**
+3. **Receiver refreshes its own bounds and subtracts `localBounds.y` (`app.js:1037-1043`):**
    ```js
    localBounds = getWindowBounds(TAB_ID);
 
    const r = msg.radius || BALL_RADIUS;
-   const minEntrySpeed = 95;
    let x = clamp(msg.globalX - localBounds.x, r + 4, Math.max(r + 4, viewportW - r - 4));
    let y = clamp(msg.globalY - localBounds.y, r + 4, Math.max(r + 4, viewportH - r - 4));
+   const vx = msg.vx;
+   const vy = msg.vy;
    ```
-   **Concrete example:** If Window A starts at `y = 100` and the ball crosses at local `outgoing.y = 300`, Window A sends `globalY = 400`. If Window B sits `120px` lower on your screen (`localBounds.y = 220`), Window B computes `y = 400 - 220 = 180`—so the ball emerges at the exact same physical monitor height (`220 + 180 = 400`), clamped safely inside `[r + 4, viewportH - r - 4]`.
+   **Concrete example:** If Window A starts at `y = 100` and the ball crosses at local `outgoing.y = 300`, Window A sends `globalY = 400`. If Window B sits `120px` lower on your screen (`localBounds.y = 220`), Window B computes `y = 400 - 220 = 180`—so the ball emerges at the exact same physical monitor height (`220 + 180 = 400`), clamped safely inside `[r + 4, viewportH - r - 4]`, with raw `vx` and `vy` preserved unchanged.
 
 ---
 
@@ -149,9 +152,9 @@ sendMessage({
 > *"Walk me through the exact frame where the ball hits the portal edge. How do you stop the first window from sending multiple handoff messages and spawning duplicate balls?"*
 
 #### Frame-by-frame walkthrough (e.g., ball exiting Window A's `RIGHT` portal edge)
-1. **Physics step moves the ball onto/past the edge (`app.js:1215-1216`):**
-   Inside `stepPhysics(dt)` (called by `tick(now)` at `app.js:2274-2287`), each ball advances by clamped delta time (`MAX_DT = 0.05s`): `b.x += b.vx * dt; b.y += b.vy * dt;`.
-2. **Edge, direction, and portal aperture checks (`app.js:1255-1259`):**
+1. **Physics step moves the ball onto/past the edge (`app.js:1384-1385`):**
+   Inside `stepPhysics(dt)` (called by `tick(now)` at `app.js:2531-2546`), each ball advances by clamped delta time (`MAX_DT = 0.05s`): `b.x += b.vx * dt; b.y += b.vy * dt;`.
+2. **Edge, direction, and portal aperture checks (`app.js:1424-1428`):**
    ```js
    if (b.x + r >= viewportW) {
      const p = activePortals.right;
@@ -159,19 +162,19 @@ sendMessage({
        if (initiateHandoff(i, 'right', p)) continue;
      }
    ```
-   When `initiateHandoff(i, 'right', p)` returns `true`, the loop executes `continue`, skipping the solid-wall bounce block immediately below it (`app.js:1260-1268`).
-3. **Window A checks per-ball re-entry gates (`app.js:792-795`):**
+   When `initiateHandoff(i, 'right', p)` returns `true`, the loop executes `continue`, skipping the solid-wall bounce block immediately below it (`app.js:1429-1437`).
+3. **Window A checks per-ball re-entry gates (`app.js:912-915`):**
    `initiateHandoff()` refuses to fire if `!outgoing`, `outgoing.handoffInFlight === true`, `Date.now() < outgoing.transferCooldownUntil` (`HANDOFF_COOLDOWN_MS = 180ms`), or `outgoing.entryEdgeImmunity === exitEdge`.
-4. **Window A generates a unique transfer token and relinquishes ownership *before* sending (`app.js:797-810`):**
+4. **Window A generates a unique transfer token and relinquishes ownership *before* sending (`app.js:917-930`):**
    - Creates `transferId = generateId()` and increments `nextSeq = Math.max(ballSeq, highestSeenSeq) + 1`.
-   - Marks `outgoing.handoffInFlight = true`, **immediately removes it from `balls` (`balls.splice(ballIndex, 1)`)**, and records `transferId` via `rememberTransferId(transferId)` (`app.js:237-246`).
-   - Because that ball is already gone from `balls[]` before `sendMessage()` fires at `app.js:853-867`, the next `requestAnimationFrame` tick cannot emit a second handoff message for it.
-5. **Window B receives, deduplicates, guards against bounce-back, and acknowledges (`app.js:872-944`):**
-   - Ignores messages where `msg.toId !== TAB_ID` (`app.js:873`).
-   - Rejects duplicate `msg.transferId` values via `rememberTransferId(msg.transferId)` (`app.js:876-878`, bounded `Set` + FIFO queue of `96` IDs).
-   - Rejects any duplicate `msg.ballId` already owned locally (`app.js:881-883`).
-   - Places the ball cleanly inside the entry wall (`x = r + 4` for `'left'`), enforces inward speed (`minEntrySpeed = 95`), sets `entryEdgeImmunity: msg.entryEdge` (cleared only once the ball moves `2.2 * radius` clear of that edge or is manually slingshotted), and sets `transferCooldownUntil: Date.now() + HANDOFF_COOLDOWN_MS` (`app.js:901-927`).
-   - Immediately sends back `BALL_HANDOFF_ACK` (`app.js:937-943`) so Window A cancels its `450ms` `rollbackTimer` (`app.js:825-840`).
-6. **Additional duplicate/loss safeguards:**
-   - **Manual reset or simultaneous startup:** `BALL_CLAIM` (`app.js:1030-1050`) ensures any peer holding a lower `seq` (or equal `seq` with a lexicographically larger `TAB_ID`) drops its ball immediately.
-   - **Mid-flight peer close or crash:** `PEER_LEAVE` (`app.js:1052-1085`), per-transfer `pendingHandoffs` rollback timers (`app.js:825-840`), and `expireStalePeers()` (`app.js:565-590`) safely recover in-flight or orphaned balls using `saved.exitEdge` so they neither duplicate nor vanish.
+   - Marks `outgoing.handoffInFlight = true`, **immediately removes it from `balls` (`balls.splice(ballIndex, 1)`)**, and records `transferId` via `rememberTransferId(transferId)` (`app.js:272-281`).
+   - Because that ball is already gone from `balls[]` before `sendMessage()` fires at `app.js:988-1002`, the next `requestAnimationFrame` tick cannot emit a second handoff message for it.
+5. **Window B receives, deduplicates, upserts, preserves raw velocity, and acknowledges (`app.js:1007-1084`):**
+   - Ignores messages where `msg.toId !== TAB_ID`, cancelled transfers (`cancelledTransferIds.has(msg.transferId)`), or stale pre-reset transfers (`msg.seq < lastClaimSeq`) (`app.js:1008-1016`).
+   - On duplicate `msg.transferId`, **re-sends `BALL_HANDOFF_ACK`** without spawning a copy (`app.js:1019-1028`).
+   - Places the ball cleanly inside the entry wall (`x = r + 4` for `'left'`), preserves exact raw `vx` and `vy` (no speed boost!), **upserts by `ballId`** via `upsertBall()` (`app.js:783-825`, `app.js:1056-1066`), sets `entryEdgeImmunity: msg.entryEdge`, and sets `transferCooldownUntil: Date.now() + HANDOFF_COOLDOWN_MS`.
+   - Immediately sends back `BALL_HANDOFF_ACK` (`app.js:1077-1083`) so Window A cancels its `450ms` `rollbackTimer`.
+6. **Missing ACK, reset, and peer-close safeguards:**
+   - **Missing/delayed ACK (`app.js:945-971`, `app.js:1164-1188`):** If no ACK arrives within `450ms`, Window A records `transferId` in `cancelledTransferIds`, sends `BALL_HANDOFF_CANCEL` so Window B drops any late-accepted copy of `ballId`, restores the ball locally **reusing `saved.ballId`**, and ignores any subsequent late `BALL_HANDOFF_ACK` for that `transferId`.
+   - **Manual reset or simultaneous startup:** `BALL_CLAIM` (`app.js:1190-1212`) advances `lastClaimSeq` and clears superseded balls/pending transfers deterministically.
+   - **Mid-flight peer close:** `PEER_LEAVE` (`app.js:1214-1248`), per-transfer `pendingHandoffs` rollback reusing `saved.ballId`, and `expireStalePeers()` (`app.js:618-645`, skipping hidden peers) prevent both duplication and loss.

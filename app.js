@@ -91,6 +91,13 @@
     bottom: document.getElementById('edge-bottom')
   };
 
+  const edgeGlowEls = {
+    left: edgeEls.left.querySelector('.portal-edge__glow'),
+    right: edgeEls.right.querySelector('.portal-edge__glow'),
+    top: edgeEls.top.querySelector('.portal-edge__glow'),
+    bottom: edgeEls.bottom.querySelector('.portal-edge__glow')
+  };
+
   const hudWinId = document.getElementById('hud-win-id');
   const hudPeerDot = document.getElementById('hud-peer-dot');
   const hudPeerStatus = document.getElementById('hud-peer-status');
@@ -148,19 +155,44 @@
   let balls = [];
   let ballSeq = 0;
   let highestSeenSeq = 0;
+  let lastClaimSeq = 0;
 
   // Anti-duplication handoff guard state
   /** @type {Map<string, object>} */
   const pendingHandoffs = new Map();
   const processedTransferIds = new Set();
   const processedTransferQueue = [];
+  const cancelledTransferIds = new Set();
+  const cancelledTransferQueue = [];
 
   // Visual effects
   const ripples = [];
   const sparks = [];
   const ambientPortalSparks = [];
   const edgeFlashUntil = { left: 0, right: 0, top: 0, bottom: 0 };
+  const edgeFlashTimers = { left: null, right: null, top: null, bottom: null };
   let bumperHitPulse = 0;
+
+  // Reduced-motion preference (pulses, sparks, waves, shake & squash only; physics unchanged)
+  const reducedMotionQuery = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
+  let prefersReducedMotion = Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+  function onReducedMotionChange(e) {
+    prefersReducedMotion = e.matches;
+    if (prefersReducedMotion) {
+      ambientPortalSparks.length = 0;
+      sparks.length = 0;
+      ripples.length = 0;
+      bumperHitPulse = 0;
+      for (const edge of ['left', 'right', 'top', 'bottom']) {
+        edgeEls[edge].classList.remove('is-flashing');
+      }
+    }
+  }
+  if (reducedMotionQuery) {
+    reducedMotionQuery.addEventListener('change', onReducedMotionChange);
+  }
 
   // Slingshot interaction state
   const drag = {
@@ -180,6 +212,9 @@
   let lastHudUpdate = 0;
   let lastRadarUpdate = 0;
   let noticeTimer = null;
+  let rafId = null;
+  let startupDiscoveryTimer = null;
+  let pausedForBfcache = false;
 
   // Lazy Web Audio API state (created strictly on user gesture)
   let audioCtx = null;
@@ -241,6 +276,17 @@
     if (processedTransferQueue.length > MAX_TRACKED_TRANSFERS) {
       const evicted = processedTransferQueue.shift();
       processedTransferIds.delete(evicted);
+    }
+    return true;
+  }
+
+  function rememberCancelledTransferId(transferId) {
+    if (cancelledTransferIds.has(transferId)) return false;
+    cancelledTransferIds.add(transferId);
+    cancelledTransferQueue.push(transferId);
+    if (cancelledTransferQueue.length > MAX_TRACKED_TRANSFERS) {
+      const evicted = cancelledTransferQueue.shift();
+      cancelledTransferIds.delete(evicted);
     }
     return true;
   }
@@ -398,10 +444,14 @@
    * ========================================================================== */
 
   function triggerEdgeFlash(edge) {
-    if (!edgeEls[edge]) return;
+    if (prefersReducedMotion || !edgeEls[edge]) return;
     edgeFlashUntil[edge] = performance.now() + 260;
     edgeEls[edge].classList.add('is-flashing');
-    window.setTimeout(() => {
+    if (edgeFlashTimers[edge] !== null) {
+      window.clearTimeout(edgeFlashTimers[edge]);
+    }
+    edgeFlashTimers[edge] = window.setTimeout(() => {
+      edgeFlashTimers[edge] = null;
       if (performance.now() >= edgeFlashUntil[edge] - 10) {
         edgeEls[edge].classList.remove('is-flashing');
       }
@@ -409,6 +459,7 @@
   }
 
   function addRipple(x, y, type, edge = null) {
+    if (prefersReducedMotion) return;
     ripples.push({
       x,
       y,
@@ -433,6 +484,7 @@
   }
 
   function spawnCrossingSparks(x, y, edge, isEntry) {
+    if (prefersReducedMotion) return;
     const isVert = edge === 'top' || edge === 'bottom';
     const baseColor = isVert ? [52, 211, 153] : [34, 211, 238];
     const count = 14;
@@ -536,7 +588,8 @@
         ballSeq: balls.length > 0 ? Math.max(...balls.map((b) => b.seq)) : highestSeenSeq,
         verticalEnabled: verticalPortalEnabled,
         gravityMode,
-        bumperEnabled
+        bumperEnabled,
+        hidden: Boolean(document.hidden)
       });
     }
   }
@@ -568,6 +621,8 @@
     let lostOwnerWithBall = false;
 
     for (const [id, peer] of peers.entries()) {
+      // Hidden/minimized peers stay listed and are removed only on PEER_LEAVE
+      if (peer.hidden) continue;
       if (now - peer.lastSeen > PEER_TIMEOUT_MS) {
         if (peer.hasBall || (remoteBallTelemetry.get(id) || []).length > 0) {
           lostOwnerWithBall = true;
@@ -599,6 +654,8 @@
     const bestGap = { left: Infinity, right: Infinity, top: Infinity, bottom: Infinity };
 
     for (const peer of peers.values()) {
+      // Close portals cleanly while a peer window is hidden/minimized
+      if (peer.hidden) continue;
       const peerLeft = peer.x;
       const peerRight = peer.x + peer.width;
       const peerTop = peer.y;
@@ -638,7 +695,7 @@
         }
       }
 
-      if (verticalPortalEnabled) {
+      if (verticalPortalEnabled && peer.verticalEnabled) {
         const overlapLeft = Math.max(localLeft, peerLeft);
         const overlapRight = Math.min(localRight, peerRight);
         const overlapX = overlapRight - overlapLeft;
@@ -690,7 +747,27 @@
     activePortals = next;
 
     for (const edge of ['left', 'right', 'top', 'bottom']) {
-      edgeEls[edge].classList.toggle('is-active', Boolean(activePortals[edge]));
+      const portal = activePortals[edge];
+      const glowEl = edgeGlowEls[edge];
+      edgeEls[edge].classList.toggle('is-active', Boolean(portal));
+      if (!glowEl) continue;
+
+      if (portal) {
+        const spanLen = Math.max(0, portal.spanEnd - portal.spanStart);
+        if (edge === 'left' || edge === 'right') {
+          glowEl.style.top = `${portal.spanStart}px`;
+          glowEl.style.height = `${spanLen}px`;
+        } else {
+          glowEl.style.left = `${portal.spanStart}px`;
+          glowEl.style.width = `${spanLen}px`;
+        }
+      } else {
+        if (edge === 'left' || edge === 'right') {
+          glowEl.style.height = '0px';
+        } else {
+          glowEl.style.width = '0px';
+        }
+      }
     }
   }
 
@@ -703,7 +780,51 @@
    * Ball Lifecycle & Per-Ball Anti-Duplication Handoff
    * ========================================================================== */
 
-  function spawnSingleBall({ x, y, vx, vy, seq = null, announce = true, clearAll = false }) {
+  function upsertBall({
+    id,
+    x,
+    y,
+    vx,
+    vy,
+    radius = BALL_RADIUS,
+    seq,
+    entryEdgeImmunity = null,
+    transferCooldownUntil = Date.now() + 120,
+    resetTrail = false
+  }) {
+    const existing = id ? balls.find((b) => b.id === id) : null;
+    if (existing) {
+      existing.x = x;
+      existing.y = y;
+      existing.vx = vx;
+      existing.vy = vy;
+      existing.radius = radius;
+      existing.seq = Math.max(existing.seq, seq);
+      existing.entryEdgeImmunity = entryEdgeImmunity;
+      existing.transferCooldownUntil = transferCooldownUntil;
+      existing.handoffInFlight = false;
+      if (resetTrail) existing.trail = [];
+      return existing;
+    }
+
+    const created = {
+      id: id || generateId(),
+      x,
+      y,
+      vx,
+      vy,
+      radius,
+      seq,
+      trail: [],
+      entryEdgeImmunity,
+      transferCooldownUntil,
+      handoffInFlight: false
+    };
+    balls.push(created);
+    return created;
+  }
+
+  function spawnSingleBall({ id = null, x, y, vx, vy, seq = null, announce = true, clearAll = false }) {
     if (clearAll) {
       for (const pending of pendingHandoffs.values()) {
         window.clearTimeout(pending.timer);
@@ -714,7 +835,7 @@
     }
 
     const nextSeq = seq !== null ? seq : Math.max(ballSeq, highestSeenSeq) + 1;
-    ballSeq = nextSeq;
+    ballSeq = Math.max(ballSeq, nextSeq);
     highestSeenSeq = Math.max(highestSeenSeq, nextSeq);
 
     // Avoid spawning dead-center inside the bumper obstacle
@@ -728,24 +849,23 @@
       }
     }
 
-    const created = {
-      id: generateId(),
+    const created = upsertBall({
+      id,
       x: spawnX,
       y: spawnY,
       vx,
       vy,
       radius: BALL_RADIUS,
       seq: nextSeq,
-      trail: [],
       entryEdgeImmunity: null,
       transferCooldownUntil: Date.now() + 120,
-      handoffInFlight: false
-    };
+      resetTrail: true
+    });
 
-    balls.push(created);
     addRipple(created.x, created.y, 'spawn');
 
     if (announce && clearAll) {
+      lastClaimSeq = Math.max(lastClaimSeq, nextSeq);
       sendMessage({
         type: 'BALL_CLAIM',
         ownerId: TAB_ID,
@@ -821,19 +941,32 @@
     spawnCrossingSparks(exitX, exitY, exitEdge, false);
     playPortalCrossing(false);
 
-    // Guard against silent peer crash mid-transfer: rollback after ACK timeout.
+    // Guard against missing ACK / silent peer crash: cancel remote & rollback same ballId.
     const rollbackTimer = window.setTimeout(() => {
       const saved = pendingHandoffs.get(transferId);
       if (!saved) return;
       pendingHandoffs.delete(transferId);
+      rememberCancelledTransferId(transferId);
+
+      // Tell receiver to drop this transfer/ballId if it had already accepted it late
+      sendMessage({
+        type: 'BALL_HANDOFF_CANCEL',
+        transferId,
+        ballId: saved.ballId,
+        seq: saved.seq,
+        fromId: TAB_ID,
+        toId: saved.toId
+      });
 
       const rvx = saved.exitEdge === 'left' ? Math.abs(saved.vx) : saved.exitEdge === 'right' ? -Math.abs(saved.vx) : saved.vx;
       const rvy = saved.exitEdge === 'top' ? Math.abs(saved.vy) : saved.exitEdge === 'bottom' ? -Math.abs(saved.vy) : saved.vy;
       spawnSingleBall({
+        id: saved.ballId,
         x: saved.fallbackX,
         y: saved.fallbackY,
         vx: rvx * RESTITUTION,
         vy: rvy * RESTITUTION,
+        seq: saved.seq,
         announce: false,
         clearAll: false
       });
@@ -841,6 +974,8 @@
 
     pendingHandoffs.set(transferId, {
       transferId,
+      ballId: outgoing.id,
+      seq: nextSeq,
       toId: portal.peerId,
       exitEdge,
       vx: outgoing.vx,
@@ -872,13 +1007,23 @@
   function handleIncomingHandoff(msg) {
     if (msg.toId !== TAB_ID) return;
 
-    // Duplicate transferId guard (strict anti-duplication)
-    if (!rememberTransferId(msg.transferId)) {
+    // Ignore handoffs cancelled by sender rollback or predating the latest reset claim
+    if (cancelledTransferIds.has(msg.transferId)) {
+      return;
+    }
+    if (typeof msg.seq === 'number' && msg.seq < lastClaimSeq) {
       return;
     }
 
-    // Prevent duplicating an identical ballId already owned locally
-    if (msg.ballId && balls.some((b) => b.id === msg.ballId)) {
+    // Duplicate transferId guard: re-ACK without duplicating the ball
+    if (!rememberTransferId(msg.transferId)) {
+      sendMessage({
+        type: 'BALL_HANDOFF_ACK',
+        transferId: msg.transferId,
+        seq: msg.seq,
+        fromId: TAB_ID,
+        toId: msg.fromId
+      });
       return;
     }
 
@@ -892,27 +1037,23 @@
     localBounds = getWindowBounds(TAB_ID);
 
     const r = msg.radius || BALL_RADIUS;
-    const minEntrySpeed = 95;
     let x = clamp(msg.globalX - localBounds.x, r + 4, Math.max(r + 4, viewportW - r - 4));
     let y = clamp(msg.globalY - localBounds.y, r + 4, Math.max(r + 4, viewportH - r - 4));
-    let vx = msg.vx;
-    let vy = msg.vy;
+    const vx = msg.vx;
+    const vy = msg.vy;
 
     if (msg.entryEdge === 'left') {
       x = r + 4;
-      vx = Math.max(Math.abs(vx), minEntrySpeed);
     } else if (msg.entryEdge === 'right') {
       x = viewportW - r - 4;
-      vx = -Math.max(Math.abs(vx), minEntrySpeed);
     } else if (msg.entryEdge === 'top') {
       y = r + 4;
-      vy = Math.max(Math.abs(vy), minEntrySpeed);
     } else if (msg.entryEdge === 'bottom') {
       y = viewportH - r - 4;
-      vy = -Math.max(Math.abs(vy), minEntrySpeed);
     }
 
-    balls.push({
+    // Upsert by ballId so the same ball can never exist twice locally
+    upsertBall({
       id: msg.ballId || generateId(),
       x,
       y,
@@ -920,10 +1061,9 @@
       vy,
       radius: r,
       seq: msg.seq || highestSeenSeq,
-      trail: [],
       entryEdgeImmunity: msg.entryEdge,
       transferCooldownUntil: Date.now() + HANDOFF_COOLDOWN_MS,
-      handoffInFlight: false
+      resetTrail: true
     });
 
     const entryX = msg.entryEdge === 'left' ? 2 : msg.entryEdge === 'right' ? viewportW - 2 : x;
@@ -952,6 +1092,7 @@
       case 'HEARTBEAT': {
         const prevPeer = peers.get(msg.id);
         const isNewPeer = !prevPeer;
+        const peerHidden = Boolean(msg.hidden);
         peers.set(msg.id, {
           id: msg.id,
           shortId: msg.shortId || formatShortId(msg.id),
@@ -963,6 +1104,7 @@
           ballCount: typeof msg.ballCount === 'number' ? msg.ballCount : (msg.hasBall ? 1 : 0),
           ballSeq: msg.ballSeq || 0,
           verticalEnabled: Boolean(msg.verticalEnabled),
+          hidden: peerHidden,
           lastSeen: Date.now()
         });
 
@@ -987,7 +1129,9 @@
           prevPeer.x !== msg.x ||
           prevPeer.y !== msg.y ||
           prevPeer.width !== msg.width ||
-          prevPeer.height !== msg.height
+          prevPeer.height !== msg.height ||
+          prevPeer.verticalEnabled !== Boolean(msg.verticalEnabled) ||
+          prevPeer.hidden !== peerHidden
         ) {
           recomputePortals();
         }
@@ -1019,10 +1163,26 @@
 
       case 'BALL_HANDOFF_ACK': {
         if (msg.toId !== TAB_ID) return;
+        // Ignore ACKs for transfers that already rolled back/cancelled
+        if (cancelledTransferIds.has(msg.transferId)) return;
         const pending = pendingHandoffs.get(msg.transferId);
         if (pending) {
           window.clearTimeout(pending.timer);
           pendingHandoffs.delete(msg.transferId);
+        }
+        break;
+      }
+
+      case 'BALL_HANDOFF_CANCEL': {
+        if (msg.toId !== TAB_ID) return;
+        rememberCancelledTransferId(msg.transferId);
+        if (msg.ballId) {
+          balls = balls.filter((b) => b.id !== msg.ballId);
+          if (drag.active && drag.targetBallId === msg.ballId) {
+            drag.active = false;
+            drag.targetBallId = null;
+            drag.capturedBall = false;
+          }
         }
         break;
       }
@@ -1037,8 +1197,10 @@
         if (shouldYield) {
           highestSeenSeq = Math.max(highestSeenSeq, incomingSeq);
           ballSeq = Math.max(ballSeq, incomingSeq);
+          lastClaimSeq = Math.max(lastClaimSeq, incomingSeq);
           for (const pending of pendingHandoffs.values()) {
             window.clearTimeout(pending.timer);
+            rememberCancelledTransferId(pending.transferId);
           }
           pendingHandoffs.clear();
           balls = [];
@@ -1060,18 +1222,21 @@
           recomputePortals();
         }
 
-        // Roll back any in-flight handoffs directed to the departing peer
+        // Roll back any in-flight handoffs directed to the departing peer, reusing ballId
         for (const [transferId, saved] of pendingHandoffs.entries()) {
           if (saved.toId === msg.id) {
             window.clearTimeout(saved.timer);
             pendingHandoffs.delete(transferId);
+            rememberCancelledTransferId(transferId);
             const rvx = saved.exitEdge === 'left' ? Math.abs(saved.vx) : saved.exitEdge === 'right' ? -Math.abs(saved.vx) : saved.vx;
             const rvy = saved.exitEdge === 'top' ? Math.abs(saved.vy) : saved.exitEdge === 'bottom' ? -Math.abs(saved.vy) : saved.vy;
             spawnSingleBall({
+              id: saved.ballId,
               x: saved.fallbackX,
               y: saved.fallbackY,
               vx: rvx * RESTITUTION,
               vy: rvy * RESTITUTION,
+              seq: saved.seq,
               announce: false,
               clearAll: false
             });
@@ -1103,6 +1268,10 @@
    * ========================================================================== */
 
   function updateAmbientPortalSparks(dt) {
+    if (prefersReducedMotion) {
+      ambientPortalSparks.length = 0;
+      return;
+    }
     // Emit gentle inward-drifting particles along exact active overlap spans
     for (const edge of ['left', 'right', 'top', 'bottom']) {
       const p = activePortals[edge];
@@ -1453,7 +1622,7 @@
 
   function drawPortalEnergyFields() {
     const nowSec = performance.now() * 0.001;
-    const pulse = 0.78 + 0.22 * Math.sin(nowSec * 3.4);
+    const pulse = prefersReducedMotion ? 1 : 0.78 + 0.22 * Math.sin(nowSec * 3.4);
 
     const drawHorizontalField = (portal, isRight) => {
       if (!portal) return;
@@ -1481,20 +1650,22 @@
       ctx.lineTo(seamX, portal.spanEnd);
       ctx.stroke();
 
-      // Oscillating energy wave along the aperture
-      ctx.strokeStyle = `rgba(34, 211, 238, ${0.5 * pulse})`;
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      const steps = Math.max(12, Math.floor(spanLen / 14));
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        const py = portal.spanStart + t * spanLen;
-        const wave = Math.sin(py * 0.055 + nowSec * 6) * 4.5 + Math.cos(py * 0.09 - nowSec * 4) * 2.5;
-        const px = isRight ? viewportW - 6 - Math.abs(wave) : 6 + Math.abs(wave);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+      // Oscillating energy wave along the aperture (suppressed in reduced-motion mode)
+      if (!prefersReducedMotion) {
+        ctx.strokeStyle = `rgba(34, 211, 238, ${0.5 * pulse})`;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        const steps = Math.max(12, Math.floor(spanLen / 14));
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const py = portal.spanStart + t * spanLen;
+          const wave = Math.sin(py * 0.055 + nowSec * 6) * 4.5 + Math.cos(py * 0.09 - nowSec * 4) * 2.5;
+          const px = isRight ? viewportW - 6 - Math.abs(wave) : 6 + Math.abs(wave);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
       }
-      ctx.stroke();
 
       // Aperture alignment brackets
       ctx.strokeStyle = `rgba(103, 232, 249, ${0.9 * pulse})`;
@@ -1546,19 +1717,21 @@
       ctx.lineTo(portal.spanEnd, seamY);
       ctx.stroke();
 
-      ctx.strokeStyle = `rgba(52, 211, 153, ${0.5 * pulse})`;
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      const steps = Math.max(12, Math.floor(spanLen / 14));
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        const px = portal.spanStart + t * spanLen;
-        const wave = Math.sin(px * 0.055 + nowSec * 6) * 4.5;
-        const py = isBottom ? viewportH - 6 - Math.abs(wave) : 6 + Math.abs(wave);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+      if (!prefersReducedMotion) {
+        ctx.strokeStyle = `rgba(52, 211, 153, ${0.5 * pulse})`;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        const steps = Math.max(12, Math.floor(spanLen / 14));
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const px = portal.spanStart + t * spanLen;
+          const wave = Math.sin(px * 0.055 + nowSec * 6) * 4.5;
+          const py = isBottom ? viewportH - 6 - Math.abs(wave) : 6 + Math.abs(wave);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
       }
-      ctx.stroke();
 
       ctx.strokeStyle = `rgba(110, 231, 183, ${0.88 * pulse})`;
       ctx.lineWidth = 1.8;
@@ -1608,12 +1781,13 @@
   function drawCenterBumper() {
     if (!bumperEnabled) return;
     const { x, y } = getBumperCenter();
-    const r = BUMPER_RADIUS + bumperHitPulse * 6;
-    const pulse = 0.7 + 0.3 * Math.sin(performance.now() * 0.004);
+    const shakePulse = prefersReducedMotion ? 0 : bumperHitPulse;
+    const r = BUMPER_RADIUS + shakePulse * 6;
+    const pulse = prefersReducedMotion ? 1 : 0.7 + 0.3 * Math.sin(performance.now() * 0.004);
 
     ctx.save();
     const glow = ctx.createRadialGradient(x, y, r * 0.2, x, y, r * 2.1);
-    glow.addColorStop(0, `rgba(167, 139, 250, ${0.34 + bumperHitPulse * 0.42})`);
+    glow.addColorStop(0, `rgba(167, 139, 250, ${0.34 + shakePulse * 0.42})`);
     glow.addColorStop(1, 'rgba(167, 139, 250, 0)');
     ctx.fillStyle = glow;
     ctx.beginPath();
@@ -1621,7 +1795,7 @@
     ctx.fill();
 
     const bodyGrad = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.1, x, y, r);
-    bodyGrad.addColorStop(0, bumperHitPulse > 0.2 ? '#f5f3ff' : '#c4b5fd');
+    bodyGrad.addColorStop(0, shakePulse > 0.2 ? '#f5f3ff' : '#c4b5fd');
     bodyGrad.addColorStop(0.55, '#6d28d9');
     bodyGrad.addColorStop(1, '#2e1065');
 
@@ -1630,8 +1804,8 @@
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.strokeStyle = `rgba(221, 214, 254, ${0.75 * pulse + bumperHitPulse * 0.25})`;
-    ctx.lineWidth = 2 + bumperHitPulse * 1.5;
+    ctx.strokeStyle = `rgba(221, 214, 254, ${0.75 * pulse + shakePulse * 0.25})`;
+    ctx.lineWidth = 2 + shakePulse * 1.5;
     ctx.stroke();
 
     // Inner precision ring
@@ -1748,10 +1922,10 @@
       ctx.arc(x, y, haloR, 0, Math.PI * 2);
       ctx.fill();
 
-      // Velocity-aligned squash & stretch (volume-preserving)
-      const angle = speed > 25 ? Math.atan2(b.vy, b.vx) : 0;
-      const stretch = 1 + clamp((speed - 180) / 3600, 0, 0.28);
-      const squash = 1 / Math.sqrt(stretch);
+      // Velocity-aligned squash & stretch (volume-preserving; disabled in reduced-motion mode)
+      const angle = !prefersReducedMotion && speed > 25 ? Math.atan2(b.vy, b.vx) : 0;
+      const stretch = prefersReducedMotion ? 1 : 1 + clamp((speed - 180) / 3600, 0, 0.28);
+      const squash = prefersReducedMotion ? 1 : 1 / Math.sqrt(stretch);
 
       ctx.translate(x, y);
       ctx.rotate(angle);
@@ -2042,13 +2216,24 @@
       hudPeerDot.className = 'status-dot status-dot--waiting';
       hudPeerStatus.className = 'telemetry__value telemetry__value--waiting';
       hudPeerStatus.textContent = 'WAITING FOR PEER';
+    } else if (peerList.length === 1) {
+      const p = peerList[0];
+      if (p.hidden) {
+        hudPeerDot.className = 'status-dot status-dot--waiting';
+        hudPeerStatus.className = 'telemetry__value telemetry__value--waiting';
+        hudPeerStatus.textContent = `HIDDEN: ${p.shortId}`;
+      } else {
+        hudPeerDot.className = 'status-dot status-dot--connected';
+        hudPeerStatus.className = 'telemetry__value telemetry__value--connected';
+        hudPeerStatus.textContent = `CONNECTED: ${p.shortId}`;
+      }
     } else {
-      hudPeerDot.className = 'status-dot status-dot--connected';
-      hudPeerStatus.className = 'telemetry__value telemetry__value--connected';
-      hudPeerStatus.textContent =
-        peerList.length === 1
-          ? `CONNECTED: ${peerList[0].shortId}`
-          : `CONNECTED: ${peerList.length} PEERS`;
+      const visibleCount = peerList.filter((p) => !p.hidden).length;
+      hudPeerDot.className = visibleCount > 0 ? 'status-dot status-dot--connected' : 'status-dot status-dot--waiting';
+      hudPeerStatus.className = visibleCount > 0 ? 'telemetry__value telemetry__value--connected' : 'telemetry__value telemetry__value--waiting';
+      hudPeerStatus.textContent = visibleCount === peerList.length
+        ? `CONNECTED: ${peerList.length} PEERS`
+        : `${visibleCount}/${peerList.length} VISIBLE`;
     }
 
     const activeEdges = ['left', 'right', 'top', 'bottom']
@@ -2248,30 +2433,103 @@
 
   window.addEventListener('resize', resizeCanvas);
 
-  let tornDown = false;
-  function teardown() {
-    if (tornDown) return;
-    tornDown = true;
+  function clearActiveTimers() {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (startupDiscoveryTimer !== null) {
+      window.clearTimeout(startupDiscoveryTimer);
+      startupDiscoveryTimer = null;
+    }
+    if (noticeTimer !== null) {
+      window.clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    for (const edge of ['left', 'right', 'top', 'bottom']) {
+      if (edgeFlashTimers[edge] !== null) {
+        window.clearTimeout(edgeFlashTimers[edge]);
+        edgeFlashTimers[edge] = null;
+      }
+      edgeEls[edge].classList.remove('is-flashing');
+    }
     for (const pending of pendingHandoffs.values()) {
       window.clearTimeout(pending.timer);
     }
     pendingHandoffs.clear();
+  }
+
+  let tornDown = false;
+  function teardown(event) {
+    if (tornDown) return;
+    clearActiveTimers();
+
+    // If entering bfcache, keep channel alive for instant pageshow restore
+    if (event && event.type === 'pagehide' && event.persisted) {
+      pausedForBfcache = true;
+      sendMessage({
+        type: 'HEARTBEAT',
+        ...localBounds,
+        shortId: SHORT_ID,
+        hasBall: balls.length > 0,
+        ballCount: balls.length,
+        ballSeq: balls.length > 0 ? Math.max(...balls.map((b) => b.seq)) : highestSeenSeq,
+        verticalEnabled: verticalPortalEnabled,
+        gravityMode,
+        bumperEnabled,
+        hidden: true
+      });
+      return;
+    }
+
+    tornDown = true;
     sendMessage({
       type: 'PEER_LEAVE',
       id: TAB_ID,
       hadBall: balls.length > 0
     });
+    channel.removeEventListener('message', handleChannelMessage);
     channel.close();
+    if (reducedMotionQuery) {
+      reducedMotionQuery.removeEventListener('change', onReducedMotionChange);
+    }
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
   }
 
+  function handleVisibilityChange() {
+    if (tornDown) return;
+    syncWindowBounds(true);
+    if (!document.hidden) {
+      lastFrameTime = performance.now();
+      recomputePortals();
+    }
+  }
+
+  function handlePageShow(event) {
+    if (!event.persisted || tornDown) return;
+    if (pausedForBfcache) {
+      pausedForBfcache = false;
+      lastFrameTime = performance.now();
+      syncWindowBounds(true);
+      recomputePortals();
+      rafId = window.requestAnimationFrame(tick);
+    }
+  }
+
+  document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('beforeunload', teardown);
   window.addEventListener('pagehide', teardown);
+  window.addEventListener('pageshow', handlePageShow);
 
   /* ==========================================================================
    * Main Loop & Bootstrap
    * ========================================================================== */
 
   function tick(now) {
+    if (tornDown || pausedForBfcache) return;
     const rawDt = (now - lastFrameTime) / 1000;
     lastFrameTime = now;
     const dt = clamp(rawDt, 0, MAX_DT);
@@ -2284,19 +2542,21 @@
     updateHud(now);
     updateRadar(now);
 
-    window.requestAnimationFrame(tick);
+    rafId = window.requestAnimationFrame(tick);
   }
 
   syncModeButtons();
   resizeCanvas();
   syncWindowBounds(true);
 
-  window.setTimeout(() => {
+  startupDiscoveryTimer = window.setTimeout(() => {
+    startupDiscoveryTimer = null;
+    if (tornDown || pausedForBfcache) return;
     const anyPeerHasBall = Array.from(peers.values()).some((p) => p.hasBall);
     if (balls.length === 0 && pendingHandoffs.size === 0 && !anyPeerHasBall) {
       resetCenterBall();
     }
   }, STARTUP_DISCOVERY_MS);
 
-  window.requestAnimationFrame(tick);
+  rafId = window.requestAnimationFrame(tick);
 })();
